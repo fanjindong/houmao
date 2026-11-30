@@ -1,12 +1,17 @@
 // ==UserScript==
 // @name         LINUX DO 帖子过滤器
 // @namespace    https://github.com/fanjindong/houmao
-// @version      0.7.0
+// @version      0.8.0
 // @description  按标题、标签和类别过滤帖子，查看过滤记录并放行单帖
 // @match        https://linux.do/*
 // @run-at       document-start
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM.setValues
+// @grant        GM.deleteValues
+// @grant        GM_addValueChangeListener
+// @grant        GM_listValues
+// @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // @updateURL    https://raw.githubusercontent.com/fanjindong/houmao/main/scripts/linux-do-topic-filter.user.js
@@ -20,7 +25,7 @@
     if (typeof value !== 'string') return [];
 
     const seen = new Set();
-    return value.split(/\r?\n/).map((keyword) => keyword.trim()).filter((keyword) => {
+    return value.split(/[\r\n]+/).map((keyword) => keyword.trim()).filter((keyword) => {
       const normalized = keyword.toLowerCase();
       if (!normalized || seen.has(normalized)) return false;
       seen.add(normalized);
@@ -54,18 +59,33 @@
   };
 
   const indexCategories = (categories, categoriesById) => {
-    if (!Array.isArray(categories)) return;
+    if (!Array.isArray(categories)) {
+      return false;
+    }
+    let changed = false;
     for (const category of categories) {
       if (category?.id != null && typeof category.name === 'string') {
-        categoriesById.set(String(category.id), category);
+        const id = String(category.id);
+        const previous = categoriesById.get(id);
+        if (!previous || previous.name !== category.name || previous.parent_category_id !== category.parent_category_id) {
+          changed = true;
+        }
+        categoriesById.set(id, category);
       }
     }
+    return changed;
   };
 
-  const indexPayloadCategories = (payload, categoriesById) => {
-    indexCategories(payload?.categories, categoriesById);
-    indexCategories(payload?.category_list?.categories, categoriesById);
-    indexCategories(payload?.topic_list?.categories, categoriesById);
+  const indexPayloadCategories = (payload, categoriesById, onChange) => {
+    let changed = false;
+    for (const list of [payload?.categories, payload?.category_list?.categories, payload?.topic_list?.categories]) {
+      if (indexCategories(list, categoriesById)) {
+        changed = true;
+      }
+    }
+    if (changed) {
+      onChange?.();
+    }
   };
 
   const categoryNames = (categoryId, categoriesById) => {
@@ -83,13 +103,15 @@
     return names;
   };
 
+  const tagNames = (topic) => Array.isArray(topic.tags)
+    ? topic.tags.map((tag) => typeof tag === 'string' ? tag : tag?.name).filter((name) => typeof name === 'string')
+    : [];
+
   const topicDetails = (topic, rules, categoriesById) => {
     const title = typeof topic?.title === 'string' ? topic.title.trim() : '';
     if (!title) return { topic, title, href: '', matches: [] };
 
-    const tags = Array.isArray(topic.tags)
-      ? topic.tags.map((tag) => typeof tag === 'string' ? tag : tag?.name).filter(Boolean)
-      : [];
+    const tags = tagNames(topic);
     const categories = categoryNames(topic.category_id, categoriesById);
     const matches = rules.allowedTopicIds?.has(String(topic.id)) ? [] : [
       { label: '标题', keywords: matchingKeywords(title, rules.title || []) },
@@ -107,32 +129,35 @@
     return { topic, title, href, matches };
   };
 
-  const ruleCandidates = (key, topics, categoriesById) => {
-    if (key === 'category') {
-      return [...categoriesById.values()].map((category) => ({
-        value: category.name.trim(),
-        label: `${categoryNames(category.id, categoriesById).join(' › ')} · 包含子类别`,
-      })).filter(({ value }) => value);
-    }
-    const tags = topics.flatMap((topic) => Array.isArray(topic.tags) ? topic.tags : [])
-      .map((tag) => typeof tag === 'string' ? tag : tag?.name)
-      .filter((tag) => typeof tag === 'string');
+  const categoryOptions = (categoriesById) => [...categoriesById.values()].map((category) => ({
+    value: category.name.trim(),
+    label: `${categoryNames(category.id, categoriesById).join(' › ')} · 包含子类别`,
+  })).filter(({ value }) => value);
+
+  const tagOptions = (topics) => {
+    const tags = [...topics].flatMap((topic) => topic.tags);
     return parseKeywords(tags.join('\n')).map((value) => ({ value, label: value }));
   };
 
-  const filterTopicPayload = (payload, rules, categoriesById, rememberTopics) => {
-    if (!payload || typeof payload !== 'object') return false;
-    indexPayloadCategories(payload, categoriesById);
+  const filterTopicPayload = (payload, rules, categoriesById, rememberTopics, onCategoryChange) => {
+    if (!payload || typeof payload !== 'object') {
+      return false;
+    }
+    indexPayloadCategories(payload, categoriesById, onCategoryChange);
     const topics = payload.topic_list?.topics;
-    if (!Array.isArray(topics)) return false;
+    if (!Array.isArray(topics)) {
+      return false;
+    }
 
     const details = topics.map((topic) => topicDetails(topic, rules, categoriesById));
-    payload.topic_list.topics = details.filter((entry) => !entry.matches.length).map((entry) => entry.topic);
+    if (details.some((entry) => entry.matches.length)) {
+      payload.topic_list.topics = details.filter((entry) => !entry.matches.length).map((entry) => entry.topic);
+    }
     rememberTopics?.(topics, details, payload.topic_list.more_topics_url);
     return true;
   };
 
-  const filterPreloadedData = (source, rules, categoriesById, rememberTopics) => {
+  const filterPreloadedData = (source, rules, categoriesById, rememberTopics, onCategoryChange) => {
     const preloaded = JSON.parse(source);
     const entries = [];
 
@@ -140,20 +165,24 @@
       try {
         const payload = typeof serialized === 'string' ? JSON.parse(serialized) : serialized;
         entries.push({ key, payload, serialized: typeof serialized === 'string' });
-        indexPayloadCategories(payload, categoriesById);
+        indexPayloadCategories(payload, categoriesById, onCategoryChange);
       } catch {}
     }
 
+    let changed = false;
     for (const entry of entries) {
-      if (filterTopicPayload(entry.payload, rules, categoriesById, rememberTopics)) {
+      const topics = entry.payload?.topic_list?.topics;
+      filterTopicPayload(entry.payload, rules, categoriesById, rememberTopics, onCategoryChange);
+      if (topics !== entry.payload?.topic_list?.topics) {
+        changed = true;
         preloaded[entry.key] = entry.serialized ? JSON.stringify(entry.payload) : entry.payload;
       }
     }
 
-    return JSON.stringify(preloaded);
+    return changed ? JSON.stringify(preloaded) : source;
   };
 
-  const listPageKey = (value, origin) => {
+  const listPageKey = (value, origin, keepPage = false) => {
     const url = new URL(value, origin);
     let pathname = url.pathname.replace(/\.json$/, '').replace(/\/$/, '') || '/latest';
     // 列表接口包含 /l/latest、分页参数，地址栏则可能只有类别或标签的路径。
@@ -162,7 +191,9 @@
       const [, kind, path, order = 'latest'] = list;
       pathname = `/${kind}/${path.split('/').pop()}/${order}`;
     }
-    url.searchParams.delete('page');
+    if (!keepPage) {
+      url.searchParams.delete('page');
+    }
     url.searchParams.sort();
     return `${pathname}${url.searchParams.size ? `?${url.searchParams}` : ''}`;
   };
@@ -187,29 +218,83 @@
     tag: 'tagKeywords',
     category: 'categoryKeywords',
     allowed: 'allowedTopics',
+    allowedTopicPrefix: 'allowedTopic:',
     rules: 'filterRules',
+    ruleVersionPrefix: 'ruleVersion:',
+    ruleChange: 'ruleChange',
   };
+  const ruleKeys = ['title', 'category', 'tag'];
   const prefix = 'houmao-linux-do-topic-filter';
   const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
   const categoriesById = new Map();
   const pages = new Map();
   const paginationPageKeys = new Map();
+  let categoryRevision = 0;
+  let categoryCandidates;
+  let savedPreviewMatches = new WeakMap();
+  const onCategoryChange = () => {
+    categoryRevision += 1;
+    categoryCandidates = undefined;
+    savedPreviewMatches = new WeakMap();
+  };
   const storedAllowed = GM_getValue(storageKeys.allowed, []);
-  let allowedTopics = new Map((Array.isArray(storedAllowed) ? storedAllowed : [])
-    .filter((topic) => topic && /^\d+$/.test(String(topic.id)) && typeof topic.title === 'string')
+  const topicIdPattern = /^\d+$/;
+  const legacyAllowedTopics = new Map((Array.isArray(storedAllowed) ? storedAllowed : [])
+    .filter((topic) => topic && topicIdPattern.test(String(topic.id)) && typeof topic.title === 'string')
     .map((topic) => [String(topic.id), { id: String(topic.id), title: topic.title }]));
-  // 旧配置只在尚未保存整份规则时读取，避免刷新后混用不同批次的规则。
-  const storedRules = GM_getValue(storageKeys.rules, null);
-  let filters = Object.fromEntries(['title', 'tag', 'category'].map((key) => [key,
-    parseKeywords(storedRules === null ? GM_getValue(storageKeys[key], '') : storedRules?.[key]),
-  ]));
+  const readAllowedTopics = () => {
+    const topics = new Map(legacyAllowedTopics);
+    for (const key of GM_listValues()) {
+      if (!key.startsWith(storageKeys.allowedTopicPrefix)) {
+        continue;
+      }
+      const id = key.slice(storageKeys.allowedTopicPrefix.length);
+      if (!topicIdPattern.test(id)) {
+        continue;
+      }
+      const title = GM_getValue(key);
+      if (typeof title === 'string') {
+        topics.set(id, { id, title });
+      } else if (title === false) {
+        topics.delete(id);
+      }
+    }
+    return topics;
+  };
+  let allowedTopics = readAllowedTopics();
+  const readRuleState = () => {
+    const stored = GM_getValue(storageKeys.rules, null);
+    const versions = Object.fromEntries(ruleKeys.map((key) => [key, new Map()]));
+    const retired = [];
+    for (const id of GM_listValues().filter((name) => name.startsWith(storageKeys.ruleVersionPrefix)).sort()) {
+      const group = id.slice(storageKeys.ruleVersionPrefix.length).split(':')[0];
+      if (!ruleKeys.includes(group)) {
+        continue;
+      }
+      const value = GM_getValue(id, null);
+      if (typeof value === 'string') {
+        versions[group].set(id, value);
+      } else if (value === null) {
+        retired.push(id);
+      }
+    }
+    const rules = {};
+    for (const key of ruleKeys) {
+      const previous = stored === null ? GM_getValue(storageKeys[key], '') : stored?.[key];
+      rules[key] = parseKeywords(versions[key].size ? [...versions[key].values()].join('\n') : previous);
+    }
+    return { rules, versions, retired };
+  };
+  let filters = readRuleState().rules;
   let drawer;
   let statusButton;
+  let continueButton;
   let savingAllowed = false;
   let savingRules = false;
   let view = 'records';
   let previousView = 'records';
   let draft;
+  let draftBase;
   let locatedRule;
   let menuTrigger;
   const editors = new Map();
@@ -219,26 +304,70 @@
   );
 
   const pageData = () => pages.get(currentPage());
-  const activeRules = () => ({ ...filters, allowedTopicIds: new Set(allowedTopics.keys()) });
+  let displayedPage = currentPage();
+  const activeRules = () => ({ ...filters, allowedTopicIds: allowedTopics });
 
-  const rememberTopics = (key, details, moreTopicsUrl) => {
-    // 标签页的分页链接会补入 tags[] 等参数，由服务端链接确定归属，不能删掉筛选条件。
-    if (typeof moreTopicsUrl === 'string' && moreTopicsUrl) {
-      paginationPageKeys.set(listPageKey(moreTopicsUrl, pageWindow.location.origin), key);
+  const refreshAllowedTopics = () => {
+    const next = readAllowedTopics();
+    if (next.size === allowedTopics.size && [...next].every(([id, topic]) => topic.title === allowedTopics.get(id)?.title)) {
+      return false;
     }
+    for (const id of new Set([...allowedTopics.keys(), ...next.keys()])) {
+      if (allowedTopics.has(id) === next.has(id)) {
+        continue;
+      }
+      for (const data of pages.values()) {
+        if (data.topics.has(id)) {
+          data.needsRefresh = true;
+        }
+      }
+    }
+    allowedTopics = next;
+    savedPreviewMatches = new WeakMap();
+    return true;
+  };
+
+  const rememberTopics = (key, details, moreTopicsUrl, incremental) => {
     let data = pages.get(key);
     if (!data) {
       data = { topics: new Map(), filtered: new Map() };
       pages.set(key, data);
     }
-    for (const entry of details) {
-      if (entry.topic?.id == null) continue;
-      const id = String(entry.topic.id);
-      data.topics.set(id, entry.topic);
-      if (entry.matches.length) data.filtered.set(id, entry);
-      else data.filtered.delete(id);
+    // 补帖只更新记录，不能用它的响应覆盖主列表的分页位置。
+    if (!incremental) {
+      const next = typeof moreTopicsUrl === 'string' && moreTopicsUrl;
+      if (next) {
+        paginationPageKeys.set(listPageKey(next, pageWindow.location.origin, true), key);
+      }
+      data.emptyNext = next && details.length && details.every((entry) => entry.matches.length) ? next : null;
+      data.nextFailed = false;
     }
-    renderStatus();
+    for (const entry of details) {
+      const topic = entry.topic;
+      if (topic?.id == null) {
+        continue;
+      }
+      const id = String(topic.id);
+      const snapshot = { id: topic.id, title: topic.title, slug: topic.slug, category_id: topic.category_id, tags: tagNames(topic) };
+      data.topics.set(id, snapshot);
+      if (entry.matches.length) {
+        data.filtered.set(id, { ...entry, topic: snapshot });
+      } else {
+        data.filtered.delete(id);
+      }
+    }
+    data.tagCandidates = undefined;
+  };
+
+  const refreshAfterResponse = (key, batches, previousCategoryRevision, incremental = false) => {
+    for (const { details, moreTopicsUrl } of batches) {
+      rememberTopics(key, details, moreTopicsUrl, incremental);
+    }
+    if (batches.length && key === currentPage()) {
+      renderStatus();
+    } else if (previousCategoryRevision !== categoryRevision && drawer?.open && view === 'rules') {
+      renderPreview();
+    }
   };
 
   const statusText = () => {
@@ -385,12 +514,13 @@
     .${prefix}-menu-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px; border: 0; border-radius: 5px; text-align: left; background: transparent; color: var(--hm-text); text-decoration: none; font: inherit; font-size: 13px; }
     .${prefix}-menu-item:hover, .${prefix}-menu-item:focus-visible { background: var(--hm-soft); }
     .${prefix}-drawer :is(button, input, a):focus-visible, .${prefix}-launcher:focus-visible { outline: 2px solid var(--hm-accent, #3265b3); outline-offset: 2px; }
-    .${prefix}-launcher {
+    .${prefix}-launcher, .${prefix}-continue {
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       min-height: 34px; padding: 6px 11px; margin-right: 8px; border: 1px solid var(--primary-low-mid, #dbe3ee);
       border-radius: 6px; background: var(--secondary, #fff); color: var(--tertiary, #3265b3);
       font: inherit; font-size: 14px; white-space: nowrap; cursor: pointer;
     }
+    .${prefix}-continue[aria-disabled="true"] { cursor: progress; opacity: .65; }
     @media (max-width: 600px) {
       .${prefix}-drawer { width: 100vw; border: 0; }
       .${prefix}-header { padding: max(12px, env(safe-area-inset-top)) 16px 8px; }
@@ -425,8 +555,22 @@
   const busy = () => savingRules || savingAllowed;
 
   const closeMenu = () => {
-    if (control('menu').matches(':popover-open')) control('menu').hidePopover();
-    menuTrigger?.setAttribute('aria-expanded', 'false');
+    const menu = control('menu');
+    const trigger = menuTrigger;
+    if (menu.matches(':popover-open')) {
+      menu.hidePopover();
+    }
+    trigger?.setAttribute('aria-expanded', 'false');
+    menuTrigger = undefined;
+    menu.replaceChildren();
+    return trigger;
+  };
+
+  const closeMenuForUpdate = () => {
+    if (drawer?.open && control('menu').matches(':popover-open')) {
+      closeMenu();
+      control(view === 'retained' ? 'back' : `${view}-tab`).focus();
+    }
   };
 
   const openMenu = (trigger, items) => {
@@ -554,55 +698,81 @@
     control('retained-empty').hidden = allowedTopics.size > 0;
   };
 
-  const draftRules = () => ({
-    ...Object.fromEntries([...editors].map(([key, editor]) => [key,
-      parseKeywords([...draft[key], editor.input.value].join('\n')),
-    ])),
-    allowedTopicIds: new Set(allowedTopics.keys()),
-  });
+  const draftKeywords = () => Object.fromEntries([...editors].map(([key, editor]) => [key,
+    parseKeywords([...draft[key], editor.input.value].join('\n')),
+  ]));
+
+  const updatePreviewList = (list, entries) => {
+    const details = list.parentNode;
+    const render = () => {
+      const fragment = document.createDocumentFragment();
+      if (details.open) {
+        for (const entry of entries) {
+          fragment.append(topicItem(entry));
+        }
+      }
+      list.replaceChildren(fragment);
+    };
+    details.ontoggle = render;
+    if (details.open) {
+      render();
+    }
+  };
 
   const renderPreview = () => {
-    const rules = draftRules();
     const data = pageData();
-    const topics = [...(data?.topics.values() || [])];
     const savedRules = activeRules();
+    const rules = { ...savedRules, ...draftKeywords() };
     const matches = [];
     const added = [];
     const restored = [];
-    for (const topic of topics) {
-      const before = topicDetails(topic, savedRules, categoriesById);
+    for (const topic of data?.topics.values() || []) {
+      // 每次收到同 ID 的新数据都会生成新快照，旧帖的基线可继续复用。
+      if (!savedPreviewMatches.has(topic)) {
+        const saved = topicDetails(topic, savedRules, categoriesById);
+        savedPreviewMatches.set(topic, saved.matches.length ? saved : null);
+      }
+      const before = savedPreviewMatches.get(topic);
       const after = topicDetails(topic, rules, categoriesById);
-      if (after.matches.length) matches.push(after);
-      if (!before.matches.length && after.matches.length) added.push(after);
-      if (before.matches.length && !after.matches.length) restored.push(before);
+      if (after.matches.length) {
+        matches.push(after);
+        if (!before) {
+          added.push(after);
+        }
+      } else if (before) {
+        restored.push(before);
+      }
     }
     control('status').textContent = data ? `预计过滤 ${matches.length} 条` : '尚无帖子数据';
-    const hasRules = ['title', 'category', 'tag'].some((key) => rules[key].length);
+    const hasRules = ruleKeys.some((key) => rules[key].length);
     const hint = !hasRules ? '添加规则后查看命中结果' : !data ? '浏览帖子列表后，可预览命中结果' : !matches.length ? '当前已读取的帖子均未命中草稿规则' : '';
     control('preview-hint').textContent = hint;
     control('preview-hint').hidden = !hint;
-    const fragment = document.createDocumentFragment();
-    for (const details of matches) fragment.append(topicItem(details));
-    control('preview').replaceChildren(fragment);
+    updatePreviewList(control('preview'), matches);
     control('changes').hidden = !data;
     for (const [name, entries, label] of [['added', added, '新增过滤'], ['restored', restored, '将恢复显示']]) {
       control(`${name}-summary`).textContent = `${label} ${entries.length} 条`;
-      const list = document.createDocumentFragment();
-      for (const entry of entries) list.append(topicItem(entry));
-      control(`${name}-list`).replaceChildren(list);
+      updatePreviewList(control(`${name}-list`), entries);
     }
     for (const key of ['category', 'tag']) {
       const editor = editors.get(key);
-      const candidates = ruleCandidates(key, topics, categoriesById);
-      const selected = new Set(draft[key].map((value) => value.toLowerCase()));
+      const candidates = key === 'category'
+        ? (categoryCandidates ??= categoryOptions(categoriesById))
+        : data && (data.tagCandidates ??= tagOptions(data.topics.values()));
       const query = editor.input.value.trim().toLowerCase();
+      const previous = editor.candidateState;
+      if (previous && previous.candidates === candidates && previous.selected === draft[key] && previous.query === query) {
+        continue;
+      }
+      editor.candidateState = { candidates, selected: draft[key], query };
+      const selected = new Set(draft[key].map((value) => value.toLowerCase()));
       const options = document.createDocumentFragment();
       const placeholder = document.createElement('option');
       placeholder.value = '';
       placeholder.textContent = '选择候选以添加';
       options.append(placeholder);
       let count = 0;
-      for (const { value, label } of candidates) {
+      for (const { value, label } of candidates || []) {
         if (selected.has(value.toLowerCase())) continue;
         if (query && !label.toLowerCase().includes(query)) continue;
         const option = document.createElement('option');
@@ -655,7 +825,10 @@
         : `「${locatedRule.keyword}」已不在当前草稿中；过滤记录保留处理当时的原因。`;
     }
     editor.input.disabled = editor.add.disabled = savingRules;
-      if (editor.candidates) editor.candidates.disabled = savingRules || editor.candidates.children.length <= 1;
+    editor.resolve.disabled = savingRules || editor.confirmedVersion === editor.versionSignature;
+    if (editor.candidates) {
+      editor.candidates.disabled = savingRules || editor.candidates.children.length <= 1;
+    }
   };
 
   const locateRule = (key, keyword) => {
@@ -669,15 +842,16 @@
     target.scrollIntoView({ block: 'nearest' });
   };
 
-  const commitInput = (key) => {
+  const commitInput = (key, text = editors.get(key).input.value) => {
     const editor = editors.get(key);
-    draft[key] = parseKeywords([...draft[key], editor.input.value].join('\n'));
+    draft[key] = parseKeywords([...draft[key], text].join('\n'));
     editor.input.value = '';
     renderChips(key);
     renderPreview();
   };
 
   const renderStatus = () => {
+    renderContinue();
     const pending = !!pageData()?.needsRefresh;
     if (statusButton) {
       const label = (pageData() ? `过滤 ${pageData().filtered.size}` : '过滤') + (pending ? ' · 待刷新' : '');
@@ -692,6 +866,18 @@
     if (view === 'records') renderRecords();
     if (view === 'rules') renderPreview();
     if (view === 'retained') renderRetained();
+    if (menuTrigger && !menuTrigger.isConnected) {
+      closeMenuForUpdate();
+    }
+  };
+
+  const onRouteChange = () => {
+    const key = currentPage();
+    if (key !== displayedPage) {
+      displayedPage = key;
+      closeMenuForUpdate();
+      renderStatus();
+    }
   };
 
   const selectView = (next) => {
@@ -713,18 +899,24 @@
   };
 
   const changeAllowedTopic = async (topic, allow) => {
-    if (busy()) return;
+    if (busy()) {
+      return;
+    }
     savingAllowed = true;
     control('action-error').hidden = true;
-    const next = new Map(allowedTopics);
     const id = String(topic.id);
-    if (allow) next.set(id, { id, title: topic.title });
-    else next.delete(id);
+    const key = storageKeys.allowedTopicPrefix + id;
     renderStatus();
     try {
-      await GM_setValue(storageKeys.allowed, [...next.values()]);
-      allowedTopics = next;
-      for (const data of pages.values()) if (data.topics.has(id)) data.needsRefresh = true;
+      if (allow) {
+        await GM_setValue(key, topic.title);
+      } else if (legacyAllowedTopics.has(id)) {
+        // 旧清单保留原样，撤销标记阻止旧条目在刷新后重新出现。
+        await GM_setValue(key, false);
+      } else {
+        await GM_deleteValue(key);
+      }
+      refreshAllowedTopics();
       showNotice(allow ? '已保留此帖，刷新后生效' : '已取消保留，刷新后生效', true);
     } catch {
       control('action-error').textContent = '保存失败，请重试。原有保留设置仍然有效。';
@@ -735,35 +927,163 @@
     }
   };
 
+  const sameKeywords = (left, right) => left.length === right.length && left.every((word, i) => word === right[i]);
+
+  const applySavedRules = (next) => {
+    if (ruleKeys.every((key) => sameKeywords(filters[key], next[key]))) {
+      return false;
+    }
+    const changed = ruleKeys.some((key) => {
+      const saved = new Set(filters[key].map((word) => word.toLowerCase()));
+      return saved.size !== next[key].length || next[key].some((word) => !saved.has(word.toLowerCase()));
+    });
+    if (changed) {
+      for (const data of pages.values()) {
+        if (data.topics.size) {
+          data.needsRefresh = true;
+        }
+      }
+    }
+    filters = next;
+    savedPreviewMatches = new WeakMap();
+    return true;
+  };
+
+  const showRuleVersions = (state) => {
+    for (const [key, editor] of editors) {
+      const versions = state.versions[key];
+      const choices = [...new Set(versions.values())];
+      const signature = choices.length > 1 ? [...versions.keys()].join('\n') : '';
+      if (editor.versionSignature !== signature) {
+        editor.versionSignature = signature;
+        editor.confirmedVersion = undefined;
+        editor.versionBox.hidden = !signature;
+        editor.versionText.textContent = signature
+          ? `多个页面分别保存了${choices.map((value) => value ? `「${value.split('\n').join('、')}」` : '空词条').join(' 和 ')}。当前按合并后的词条过滤。` : '';
+        editor.resolve.textContent = '采用本组草稿';
+      }
+      editor.resolve.disabled = savingRules || editor.confirmedVersion === signature;
+    }
+  };
+
+  const refreshSavedRules = () => {
+    const state = readRuleState();
+    const latest = state.rules;
+    const changed = applySavedRules(latest);
+    if (draft && !savingRules) {
+      showRuleVersions(state);
+      for (const [key, editor] of editors) {
+        if (!editor.versionSignature && !editor.input.value && sameKeywords(draft[key], draftBase[key]) && !sameKeywords(draft[key], latest[key])) {
+          draftBase[key] = latest[key];
+          draft[key] = latest[key];
+          renderChips(key);
+        }
+      }
+    }
+    return changed;
+  };
+
+  const persistDraft = (next) => navigator.locks.request(`${prefix}-rules`, { ifAvailable: true }, async (lock) => {
+    if (!lock) {
+      return '另一个标签页正在保存规则。草稿已保留，请稍后再保存。';
+    }
+    const state = readRuleState();
+    const latest = state.rules;
+    applySavedRules(latest);
+    showRuleVersions(state);
+    const merged = { ...next };
+    const conflicts = [];
+    const updates = {};
+    const obsolete = [...state.retired];
+    const revision = crypto.randomUUID();
+    for (const key of ruleKeys) {
+      const editor = editors.get(key);
+      const resolving = editor.versionSignature && editor.confirmedVersion === editor.versionSignature;
+      if (sameKeywords(next[key], draftBase[key]) && !resolving) {
+        if (!editor.versionSignature) {
+          merged[key] = latest[key];
+        }
+        continue;
+      }
+      if (editor.versionSignature && !resolving) {
+        return `请先核对${editor.label}的并行版本，选择“采用本组草稿”后再保存。`;
+      }
+      if (!resolving && sameKeywords(next[key], latest[key])) {
+        continue;
+      }
+      if (!resolving && !sameKeywords(latest[key], draftBase[key]) && !sameKeywords(latest[key], next[key])) {
+        const remote = latest[key].length ? `其他页已保存「${latest[key].join('、')}」` : '其他页已清空';
+        conflicts.push(`${editor.label}（${remote}）`);
+      }
+      // 只替换实际编辑且本页已经见过的版本。延迟送达的并行写入拥有独立键。
+      for (const id of state.versions[key].keys()) {
+        updates[id] = null;
+        obsolete.push(id);
+      }
+      updates[`${storageKeys.ruleVersionPrefix}${key}:${revision}`] = next[key].join('\n');
+    }
+    if (conflicts.length) {
+      draft = merged;
+      draftBase = { ...latest };
+      return `${conflicts.join('，')}有冲突。草稿已保留，核对后再次保存将采用本页词条。`;
+    }
+    if (Object.keys(updates).length) {
+      updates[storageKeys.ruleChange] = revision;
+      await GM.setValues(updates);
+      // 已淘汰版本在同批写入时已清空，删除空标记失败不影响新规则生效。
+      if (obsolete.length) {
+        try {
+          await GM.deleteValues(obsolete);
+        } catch (error) {
+          console.warn('帖子过滤规则已保存，旧版本标记将在下次保存时清理。', error);
+        }
+      }
+    } else if (ruleKeys.some((key) => editors.get(key).versionSignature)) {
+      return '还有同组并行保存的版本。核对词条，选择“采用本组草稿”后再保存。';
+    }
+    const committed = readRuleState();
+    applySavedRules(committed.rules);
+    showRuleVersions(committed);
+    draft = { ...merged };
+    draftBase = { ...merged };
+    return '';
+  });
+
   const saveSettings = async (refresh) => {
-    if (busy()) return;
-    for (const key of editors.keys()) commitInput(key);
-    const next = Object.fromEntries(['title', 'category', 'tag'].map((key) => [key, [...draft[key]]]));
+    if (busy()) {
+      return;
+    }
+    const next = draftKeywords();
     savingRules = true;
     control('rules-error').hidden = true;
     control('save').disabled = control('save-refresh').disabled = control('close').disabled = control('refresh-list').disabled = true;
-    for (const key of editors.keys()) renderChips(key);
+    for (const [key, editor] of editors) {
+      draft[key] = next[key];
+      editor.input.value = '';
+      renderChips(key);
+    }
     try {
-      await GM_setValue(storageKeys.rules, Object.fromEntries(
-        ['title', 'category', 'tag'].map((key) => [key, next[key].join('\n')]),
-      ));
-      const changed = ['title', 'category', 'tag'].some((key) => {
-        const saved = new Set(filters[key].map((keyword) => keyword.toLowerCase()));
-        return saved.size !== next[key].length || next[key].some((keyword) => !saved.has(keyword.toLowerCase()));
-      });
-      // 已加载的列表可能仍由 Discourse 缓存；后续分页不能证明整张列表已采用新规则。
-      if (changed) for (const data of pages.values()) if (data.topics.size) data.needsRefresh = true;
-      filters = next;
-      renderPreview();
-      if (refresh) pageWindow.location.reload();
-      else showNotice('已保存，将用于后续加载');
+      const conflict = await persistDraft(next);
+      if (conflict) {
+        control('rules-error').textContent = conflict;
+        control('rules-error').hidden = false;
+        return;
+      }
+      if (refresh) {
+        pageWindow.location.reload();
+      } else {
+        showNotice('已保存，将用于后续加载');
+      }
     } catch {
       control('rules-error').textContent = '保存失败，请重试。输入的规则已保留。';
       control('rules-error').hidden = false;
     } finally {
       savingRules = false;
       control('save').disabled = control('save-refresh').disabled = control('close').disabled = false;
-      for (const key of editors.keys()) renderChips(key);
+      for (const key of editors.keys()) {
+        renderChips(key);
+      }
+      showRuleVersions(readRuleState());
       renderStatus();
     }
   };
@@ -858,7 +1178,21 @@
       location.className = `${prefix}-rule-location ${prefix}-${key}-location`;
       location.setAttribute('role', 'status');
       location.hidden = true;
-      editors.set(key, { input, chips, add, label, location });
+      const versionBox = document.createElement('div');
+      const versionText = document.createElement('p');
+      versionText.setAttribute('role', 'status');
+      const resolve = document.createElement('button');
+      resolve.type = 'button';
+      resolve.className = `${prefix}-button ${prefix}-${key}-resolve`;
+      versionBox.hidden = true;
+      versionBox.append(versionText, resolve);
+      const editor = { input, chips, add, label, location, versionBox, versionText, resolve };
+      editors.set(key, editor);
+      resolve.addEventListener('click', () => {
+        editor.confirmedVersion = editor.versionSignature;
+        resolve.textContent = '已选择本组草稿，保存后生效';
+        resolve.disabled = true;
+      });
       input.addEventListener('input', renderPreview);
       input.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
@@ -868,14 +1202,15 @@
       });
       input.addEventListener('paste', (event) => {
         const text = event.clipboardData.getData('text');
-        if (!/[\r\n]/.test(text)) return;
+        if (!/[\r\n]/.test(text)) {
+          return;
+        }
         event.preventDefault();
-        input.value = input.value.slice(0, input.selectionStart) + text + input.value.slice(input.selectionEnd);
-        commitInput(key);
+        commitInput(key, input.value.slice(0, input.selectionStart) + text + input.value.slice(input.selectionEnd));
       });
       add.addEventListener('click', () => { commitInput(key); input.focus(); });
       row.append(input, add);
-      group.append(chips, row, location);
+      group.append(chips, row, location, versionBox);
       if (key !== 'title') {
         const candidates = document.createElement('select');
         candidates.className = `${prefix}-input ${prefix}-candidates ${prefix}-${key}-candidates`;
@@ -914,17 +1249,28 @@
     ]));
     control('close').addEventListener('click', () => { if (!busy()) drawer.close(); });
     drawer.addEventListener('cancel', (event) => { if (busy()) event.preventDefault(); });
-    drawer.addEventListener('close', () => { closeMenu(); draft = undefined; });
+    drawer.addEventListener('close', () => {
+      closeMenu();
+      draft = undefined;
+      draftBase = undefined;
+    });
     drawer.addEventListener('click', (event) => { if (event.target === drawer && !busy()) drawer.close(); });
     control('notice-refresh').addEventListener('click', () => { if (!busy()) pageWindow.location.reload(); });
     control('refresh-list').addEventListener('click', () => { if (!busy()) pageWindow.location.reload(); });
     control('save').addEventListener('click', () => saveSettings(false));
     control('save-refresh').addEventListener('click', () => saveSettings(true));
     control('menu').addEventListener('toggle', (event) => {
-      if (event.newState === 'closed') menuTrigger?.setAttribute('aria-expanded', 'false');
+      if (event.newState === 'closed' && !control('menu').matches(':popover-open')) {
+        closeMenu();
+      }
     });
     control('menu').addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeMenu(); menuTrigger?.focus(); return; }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMenu()?.focus();
+        return;
+      }
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
       const items = [...control('menu').querySelectorAll(`.${prefix}-menu-item:not(:disabled)`)];
@@ -938,8 +1284,15 @@
     if (!drawer) initializeDrawer();
     if (!drawer.open) {
       locatedRule = undefined;
-      draft = Object.fromEntries(['title', 'category', 'tag'].map((key) => [key, [...filters[key]]]));
+      const state = readRuleState();
+      applySavedRules(state.rules);
+      draftBase = { ...filters };
+      draft = { ...filters };
       for (const [key, editor] of editors) { editor.input.value = ''; renderChips(key); }
+      for (const editor of editors.values()) {
+        editor.versionSignature = undefined;
+      }
+      showRuleVersions(state);
       control('rules-error').hidden = control('action-error').hidden = control('notice').hidden = true;
       drawer.showModal();
     }
@@ -948,8 +1301,76 @@
   };
   const openSettings = () => openDrawer('rules');
 
+  const emptyTopicList = (data) => {
+    if (!data?.emptyNext && !data?.loadingNext) {
+      return;
+    }
+    const router = pageWindow.Discourse?.__container__?.lookup('service:router');
+    for (let route = router?.currentRoute; route; route = route.parent) {
+      const list = route.attributes?.list;
+      // XHR 先于站点模型更新分页地址，保持正在操作的按钮和键盘焦点。
+      if (list && list === data.loadingNext) {
+        return list;
+      }
+      if (list && list.more_topics_url === data.emptyNext && list.topics?.length === 0 && typeof list.loadMore === 'function') {
+        return list;
+      }
+    }
+  };
+
+  const continueList = async () => {
+    const data = pageData();
+    const list = emptyTopicList(data);
+    if (!list || data.loadingNext || list.loadingMore) {
+      return;
+    }
+    data.loadingNext = list;
+    data.nextFailed = false;
+    renderContinue();
+    try {
+      // 由当前 Discourse 模型沿服务端分页链接取数，并把可见帖子追加到原列表。
+      await list.loadMore();
+    } catch {
+      // Discourse 在成功回调中清除 loadingMore，失败后也应允许用户重试本页。
+      list.set('loadingMore', false);
+      data.nextFailed = true;
+    } finally {
+      data.loadingNext = null;
+      renderContinue();
+    }
+  };
+
+  const renderContinue = () => {
+    const data = pages.get(displayedPage);
+    const list = emptyTopicList(data);
+    if (!list || !statusButton?.isConnected) {
+      if (continueButton?.isConnected) {
+        continueButton.remove();
+      }
+      return;
+    }
+    if (!continueButton) {
+      continueButton = document.createElement('button');
+      continueButton.type = 'button';
+      continueButton.className = `${prefix}-continue`;
+      continueButton.addEventListener('click', continueList);
+    }
+    const loading = Boolean(data.loadingNext || list.loadingMore);
+    const label = loading ? '正在加载帖子…' : data.nextFailed ? '加载失败，重试下一页' : '继续加载帖子';
+    if (continueButton.textContent !== label) {
+      continueButton.textContent = label;
+    }
+    continueButton.setAttribute('aria-disabled', String(loading));
+    if (continueButton.parentNode !== statusButton.parentNode) {
+      statusButton.parentNode.append(continueButton);
+    }
+  };
+
   const mountStatus = () => {
-    if (statusButton?.isConnected) return;
+    if (statusButton?.isConnected) {
+      renderContinue();
+      return;
+    }
     const toolbar = document.querySelector('.navigation-controls');
     if (!toolbar) return;
     if (!statusButton) {
@@ -966,35 +1387,86 @@
 
   const installXhrFilter = () => {
     const originalOpen = pageWindow.XMLHttpRequest?.prototype.open;
-    if (typeof originalOpen !== 'function') return;
-    const processed = new WeakSet();
+    if (typeof originalOpen !== 'function') {
+      return;
+    }
+    const requests = new WeakMap();
+    const restoreFields = (xhr, originals) => {
+      for (const [name, descriptor] of originals) {
+        if (descriptor) {
+          Object.defineProperty(xhr, name, descriptor);
+        } else {
+          delete xhr[name];
+        }
+      }
+    };
+    const replaceText = (xhr, request, payload) => {
+      const filtered = { configurable: true, value: JSON.stringify(payload) };
+      const originals = new Map();
+      try {
+        for (const name of ['responseText', 'response']) {
+          const original = Object.getOwnPropertyDescriptor(xhr, name);
+          Object.defineProperty(xhr, name, filtered);
+          originals.set(name, original);
+        }
+      } catch {
+        restoreFields(xhr, originals);
+        return false;
+      }
+      request.originals = originals;
+      return true;
+    };
+
+    const onStateChange = (xhr) => {
+      const request = requests.get(xhr);
+      if (xhr.readyState !== 4) {
+        // 复用实例时，页面在新请求的 OPENED 事件中就应读到原生响应。
+        if (request.originals) {
+          restoreFields(xhr, request.originals);
+          delete request.originals;
+        }
+        return;
+      }
+      if (request.processed) {
+        return;
+      }
+      request.processed = true;
+      if (xhr.status < 200 || xhr.status >= 300) {
+        // 失败响应即使带帖子和分页字段，也不能推进站点尚未加载成功的列表。
+        return;
+      }
+
+      const previousCategoryRevision = categoryRevision;
+      try {
+        const batches = [];
+        const collect = (_topics, details, moreTopicsUrl) => batches.push({ details, moreTopicsUrl });
+        if (xhr.responseType === 'json') {
+          filterTopicPayload(xhr.response, activeRules(), categoriesById, collect, onCategoryChange);
+        } else if (!xhr.responseType || xhr.responseType === 'text') {
+          const payload = JSON.parse(xhr.responseText);
+          const topics = payload?.topic_list?.topics;
+          filterTopicPayload(payload, activeRules(), categoriesById, collect, onCategoryChange);
+          if (topics !== payload?.topic_list?.topics && !replaceText(xhr, request, payload)) {
+            // 文本改写失败时类别数据仍可用于预览，帖子不计入实际记录。
+            batches.length = 0;
+          }
+        }
+        refreshAfterResponse(request.key, batches, previousCategoryRevision, request.incremental);
+      } catch {}
+    };
 
     pageWindow.XMLHttpRequest.prototype.open = function (...args) {
       const result = originalOpen.apply(this, args);
-      const requestKey = listPageKey(args[1], pageWindow.location.origin);
-      const key = paginationPageKeys.get(requestKey) || requestKey;
-      this.addEventListener('readystatechange', () => {
-        if (this.readyState !== 4 || processed.has(this)) return;
-        processed.add(this);
-
-        try {
-          const batches = [];
-          const collect = (_topics, details, moreTopicsUrl) => batches.push({ details, moreTopicsUrl });
-          if (this.responseType === 'json') {
-            filterTopicPayload(this.response, activeRules(), categoriesById, collect);
-          } else if (!this.responseType || this.responseType === 'text') {
-            const payload = JSON.parse(this.responseText);
-            if (filterTopicPayload(payload, activeRules(), categoriesById, collect)) {
-              Object.defineProperty(this, 'responseText', {
-                configurable: true,
-                value: JSON.stringify(payload),
-              });
-            }
-          }
-          // 响应成功改写后才记录数量，避免将未能交给页面的结果算作已过滤。
-          for (const { details, moreTopicsUrl } of batches) rememberTopics(key, details, moreTopicsUrl);
-        } catch {}
-      }, true);
+      const origin = pageWindow.location.origin;
+      const url = new URL(args[1], origin);
+      const incremental = url.origin === origin && url.searchParams.has('topic_ids');
+      // “显示新帖”使用当前列表模型发起请求，返回时地址栏可能已经切页。
+      const key = incremental ? currentPage()
+        : paginationPageKeys.get(listPageKey(url, origin, true)) || listPageKey(url, origin);
+      if (!requests.has(this)) {
+        this.addEventListener('readystatechange', () => onStateChange(this), true);
+      }
+      requests.set(this, { key, incremental, processed: false });
       return result;
     };
   };
@@ -1004,14 +1476,20 @@
       const element = document.getElementById('data-preloaded');
       if (!element) return false;
       try {
+        const previousCategoryRevision = categoryRevision;
         const batches = [];
-        element.textContent = filterPreloadedData(
-          element.textContent,
+        const source = element.textContent;
+        const filtered = filterPreloadedData(
+          source,
           activeRules(),
           categoriesById,
           (_topics, details, moreTopicsUrl) => batches.push({ details, moreTopicsUrl }),
+          onCategoryChange,
         );
-        for (const { details, moreTopicsUrl } of batches) rememberTopics(currentPage(), details, moreTopicsUrl);
+        if (filtered !== source) {
+          element.textContent = filtered;
+        }
+        refreshAfterResponse(currentPage(), batches, previousCategoryRevision);
         return true;
       } catch {
         // 预载节点可能早于完整 JSON 到达，解析成功后才可停止监听。
@@ -1037,10 +1515,28 @@
     const original = pageWindow.history[method];
     pageWindow.history[method] = function (...args) {
       const result = original.apply(this, args);
-      renderStatus();
+      onRouteChange();
       return result;
     };
   }
-  pageWindow.addEventListener('popstate', renderStatus);
+  pageWindow.addEventListener('popstate', onRouteChange);
+  pageWindow.addEventListener('focus', () => {
+    const rulesChanged = refreshSavedRules();
+    if (refreshAllowedTopics() || rulesChanged) {
+      renderStatus();
+    }
+  });
+  for (const key of [storageKeys.rules, storageKeys.ruleChange]) {
+    GM_addValueChangeListener(key, (_key, _old, _next, remote) => {
+      if (remote) {
+        // 等扩展把同一批所有键应用到本页副本后，再读取规则。
+        queueMicrotask(() => {
+          if (refreshSavedRules()) {
+            renderStatus();
+          }
+        });
+      }
+    });
+  }
   GM_registerMenuCommand('设置帖子过滤词', openSettings);
 }());
